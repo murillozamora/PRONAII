@@ -1,0 +1,702 @@
+
+
+library(haven)
+datos <- read_dta("C:/Users/efren.murilloza/OneDrive/PRONAII IA/pronaii_ia_lite_2.dta")
+datos <- read_dta("C:/Users/Efrén/OneDrive/PRONAII IA/pronaii_ia_lite_2.dta")
+
+########################################################
+
+# ─────────────────────────────────────────────────────
+# 1. Package Setup
+# ─────────────────────────────────────────────────────
+if (!require("pacman")) install.packages("pacman")
+pacman::p_load(
+  xgboost, lightgbm, SHAPforxgboost, fastshap,
+  tidyverse, caret, data.table, ggplot2, ggrepel, forcats
+)
+
+# ─────────────────────────────────────────────────────
+# 2. Data Preprocessing
+# ─────────────────────────────────────────────────────
+message("Preparando datos...")
+
+datos <- datos %>%
+  mutate(across(c(sexo, localidad_id, k16_jabb), ~as.numeric(as.factor(.x))))
+
+features <- c("edad", "sexo", "localidad_id", "k16_jabb", 
+              "litio_u2", "boro_u2", "aluminio_u2", "titanio_u2",
+              "manganeso_u2", "niquel_u2", "cobalto_u2", "cobre_u2",
+              "zinc_u2", "arsenico_u2", "selenio_u2", "estroncio_u2",
+              "molibdeno_u2", "cadmio_u2", "estano_u2", "yodo_u2",
+              "telurio_u2", "cesio_u2", "bario_u2", "mercurio_u2",
+              "talio_u2", "plomo_u2")
+
+stopifnot(all(features %in% names(datos)))
+
+# Eliminar filas con NA en la variable objetivo
+na_count <- sum(is.na(datos$kim1))
+message(paste("Valores NA en kim1:", na_count))
+datos <- datos[!is.na(datos$kim1), ]
+
+# ─────────────────────────────────────────────────────
+# 3. Train/Test Split
+# ─────────────────────────────────────────────────────
+set.seed(123)
+
+if (length(unique(datos$kim1)) < 2) stop("Variable kim1 sin variabilidad suficiente")
+
+train_index <- tryCatch(
+  createDataPartition(datos$kim1, p = 0.8, list = FALSE),
+  error = function(e) {
+    message("Partición estratificada fallida. Usando muestreo aleatorio.")
+    sample(1:nrow(datos), size = floor(0.8 * nrow(datos)))
+  }
+)
+
+train_data <- datos[train_index, ]
+test_data <- datos[-train_index, ]
+
+message(paste("Entrenamiento:", nrow(train_data), " | Prueba:", nrow(test_data)))
+
+# ─────────────────────────────────────────────────────
+# 4. Model Training (XGBoost)
+# ─────────────────────────────────────────────────────
+dtrain <- xgb.DMatrix(data = as.matrix(train_data[, features]), label = train_data$kim1)
+dtest  <- xgb.DMatrix(data = as.matrix(test_data[, features]), label = test_data$kim1)
+
+params <- list(
+  objective = ifelse(length(unique(datos$kim1)) == 2, "binary:logistic", "reg:squarederror"),
+  eta = 0.01, max_depth = 6, min_child_weight = 5,
+  subsample = 0.8, colsample_bytree = 0.8,
+  eval_metric = ifelse(length(unique(datos$kim1)) == 2, "logloss", "rmse")
+)
+
+xgb_model <- xgb.train(
+  params = params,
+  data = dtrain,
+  nrounds = 1000,
+  watchlist = list(train = dtrain, test = dtest),
+  early_stopping_rounds = 50,
+  print_every_n = 50,
+  verbose = 1
+)
+
+# ─────────────────────────────────────────────────────
+# 5. Feature Importance Visualization
+# ─────────────────────────────────────────────────────
+xgb_imp <- xgb.importance(model = xgb_model)
+top_features <- xgb_imp[1:10, ] %>%
+  mutate(Feature = fct_reorder(Feature, Gain))
+
+ggplot(top_features, aes(x = Gain, y = Feature)) +
+  geom_col(fill = "#2c7bb6", width = 0.7) +
+  geom_text(aes(label = sprintf("%.1f%%", 100 * Gain)), hjust = -0.1, size = 3) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Top 10 Features by Gain", x = "Relative Importance", y = "") +
+  theme_minimal(base_size = 10) +
+  theme(panel.grid.major.y = element_blank(), plot.title = element_text(face = "bold", hjust = 0.5))
+
+# ─────────────────────────────────────────────────────
+# 6. Heatmap of Importance Metrics
+# ─────────────────────────────────────────────────────
+feature_labels <- c(
+  "litio_u2" = "Lithium", "estano_u2" = "Tin", "cadmio_u2" = "Cadmium",
+  "plomo_u2" = "Lead", "zinc_u2" = "Zinc", "molibdeno_u2" = "Molybdenum",
+  "cobre_u2" = "Copper", "talio_u2" = "Thallium", "arsenico_u2" = "Arsenic",
+  "edad" = "Age", "telurio_u2" = "Tellurium", "localidad_id" = "Location",
+  "manganeso_u2" = "Manganese", "sexo" = "Sex"
+)
+
+metric_labels <- c("Gain" = "Contribution", "Cover" = "Coverage", "Frequency" = "Frequency")
+
+plot_data <- xgb_imp %>%
+  filter(Feature %in% names(feature_labels)) %>%
+  mutate(Feature = feature_labels[Feature]) %>%
+  arrange(Gain) %>%
+  melt(id.vars = "Feature") %>%
+  mutate(variable = metric_labels[variable]) %>%
+  na.omit()
+
+ggplot(plot_data, aes(x = variable, y = Feature, fill = value)) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  geom_text(aes(label = sprintf("%.1f%%", 100 * value)), color = "white", size = 2.5) +
+  scale_fill_gradient(low = "#2166ac", high = "#b2182b", labels = scales::percent_format(accuracy = 1)) +
+  labs(x = "Metric", y = "", fill = "Relative\nImportance") +
+  theme_minimal(base_size = 8) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid = element_blank(),
+        legend.key.height = unit(0.4, "cm"),
+        legend.key.width = unit(0.3, "cm"))
+
+# ─────────────────────────────────────────────────────
+# 7. Bubble Plot: Gain vs. Cover
+# ─────────────────────────────────────────────────────
+plot_data <- xgb_imp %>%
+  filter(Feature %in% names(feature_labels)) %>%
+  mutate(Feature = feature_labels[Feature]) %>%
+  arrange(desc(Gain)) %>%
+  slice(1:10) %>%
+  na.omit()
+
+ggplot(plot_data, aes(x = Gain, y = Cover)) +
+  geom_segment(aes(xend = max(Gain) * 1.05, yend = Cover), linetype = "dashed", color = "grey80") +
+  geom_point(aes(size = Frequency), color = "#1a9850", alpha = 0.8) +
+  geom_text_repel(aes(label = Feature), size = 2.8, box.padding = 0.3) +
+  scale_size_continuous(range = c(3, 7), labels = scales::percent_format(accuracy = 1)) +
+  scale_x_continuous(labels = scales::percent_format(accuracy = 1)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  labs(x = "Relative Contribution (Gain)", y = "Coverage Fraction", size = "Split Frequency") +
+  theme_minimal(base_size = 9) +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+
+# ─────────────────────────────────────────────────────
+# 8. Performance Metrics
+# ─────────────────────────────────────────────────────
+preds <- predict(xgb_model, dtest)
+
+rmse <- sqrt(mean((preds - test_data$kim1)^2))
+mae  <- mean(abs(preds - test_data$kim1))
+r2   <- cor(preds, test_data$kim1)^2
+
+cat("RMSE:", round(rmse, 4), "\n")
+cat("MAE:", round(mae, 4), "\n")
+cat("R²:", round(r2, 4), "\n")
+
+# ─────────────────────────────────────────────────────
+# 9. SHAP Value Interpretation
+# ─────────────────────────────────────────────────────
+X_train <- as.matrix(train
+
+
+########################################################
+########## LightGBM with SHAP Values
+########################################################
+# ── Load Required Libraries ──
+library(lightgbm)
+library(ggplot2)
+library(tidyr)
+library(scales)
+library(stringr)
+library(dplyr)
+library(Metrics)
+library(caret)
+
+# ── Check Dataset ──
+if (!exists("datos")) {
+  stop("Error: 'datos' dataset not found. Please ensure it is correctly loaded.")
+}
+
+# ── Feature Translation Function ──
+feature_translation <- c(
+  "litio" = "Lithium", "titanio" = "Titanium", "selenio" = "Selenium",
+  "mercurio" = "Mercury", "cobre" = "Copper", "telurio" = "Tellurium",
+  "estano" = "Tin", "plomo" = "Lead", "localidad" = "Location",
+  "edad" = "Age", "manganeso" = "Manganese", "sexo" = "Sex",
+  "talio" = "Thallium", "molibdeno" = "Molybdenum", "kim1" = "KIM-1"
+)
+
+translate_features <- function(feature_names) {
+  feature_names %>%
+    str_to_lower() %>%
+    str_remove_all("_u\\d+|_ajustado|_adjusted|_\\d+$") %>%
+    str_replace_all("_", " ") %>%
+    str_replace_all(feature_translation) %>%
+    str_to_title() %>%
+    str_trim()
+}
+
+# ── Data Split ──
+set.seed(123)
+train_indices <- sample(1:nrow(datos), size = 0.8 * nrow(datos))
+train_data <- datos[train_indices, ]
+test_data  <- datos[-train_indices, ]
+features <- setdiff(names(train_data), "kim1")
+
+# ── Train LightGBM ──
+message("\nTraining LightGBM model...")
+dtrain_lgb <- lgb.Dataset(data = as.matrix(train_data[, features]), label = train_data$kim1)
+
+params_lgb <- list(
+  objective = ifelse(length(unique(train_data$kim1)) == 2, "binary", "regression"),
+  metric = ifelse(length(unique(train_data$kim1)) == 2, "binary_logloss", "rmse"),
+  learning_rate = 0.01, num_leaves = 31, min_data_in_leaf = 20,
+  feature_fraction = 0.8, bagging_fraction = 0.8
+)
+
+lgb_model <- lgb.train(
+  params = params_lgb,
+  data = dtrain_lgb,
+  valids = list(test = lgb.Dataset(data = as.matrix(test_data[, features]), label = test_data$kim1)),
+  nrounds = 1000,
+  early_stopping_rounds = 50,
+  verbose = 1
+)
+
+# ── Evaluate Model ──
+message("\nCalculating evaluation metrics...")
+predictions <- predict(lgb_model, as.matrix(test_data[, features]))
+actual_values <- test_data$kim1
+
+rmse_value <- rmse(actual_values, predictions)
+mae_value  <- mae(actual_values, predictions)
+r2_value   <- cor(predictions, actual_values, use = "complete.obs")^2
+
+metrics <- data.frame(Metric = c("RMSE", "MAE", "R²"), Value = c(rmse_value, mae_value, r2_value))
+print(metrics)
+
+# ── Required Libraries ──
+library(lightgbm)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(scales)
+library(stringr)
+library(viridis)
+library(gridExtra)
+library(pheatmap)
+
+# ── Feature Translation Function ──
+translate_features <- function(feature_names) {
+  translations <- c(
+    "litio" = "Lithium", "telurio" = "Tellurium", "titanio" = "Titanium",
+    "selenio" = "Selenium", "zinc" = "Zinc", "mercurio" = "Mercury",
+    "estano" = "Tin", "plomo" = "Lead", "cobre" = "Copper",
+    "estroncio" = "Strontium", "yodo" = "Iodine", "localidad_id" = "Location",
+    "edad" = "Age", "manganeso" = "Manganese", "sexo" = "Sex",
+    "talio" = "Thallium", "molibdeno" = "Molybdenum", "bario" = "Barium",
+    "kim1" = "KIM-1"
+  )
+  
+  feature_names %>%
+    tolower() %>%
+    str_remove_all("_u\\d+|_ajustado|_adjusted") %>%
+    str_replace_all(setNames(translations, tolower(names(translations)))) %>%
+    str_to_title()
+}
+
+# ── LightGBM Feature Importance ──
+message("\nGenerating LightGBM feature importance plot...")
+
+lgb_importance <- lgb.importance(lgb_model, percentage = TRUE)
+
+# Basic Gain Plot
+ggplot(lgb_importance, aes(x = reorder(Feature, Gain), y = Gain)) +
+  geom_bar(stat = "identity", fill = "#1f77b4") +
+  coord_flip() +
+  labs(title = "Feature Importance in LightGBM", x = "Feature", y = "Gain") +
+  theme_minimal()
+
+# Top 10 Features with Translations
+top_10_importance <- lgb_importance %>%
+  arrange(desc(Gain)) %>%
+  head(10) %>%
+  mutate(Feature_English = translate_features(Feature))
+
+# Multi-Metric Plot
+plot_data <- top_10_importance %>%
+  select(Feature_English, Gain, Cover, Frequency) %>%
+  pivot_longer(cols = c("Gain", "Cover", "Frequency"),
+               names_to = "Metric", values_to = "Value") %>%
+  mutate(
+    Feature_English = factor(Feature_English, levels = rev(unique(Feature_English))),
+    Metric = factor(Metric, levels = c("Gain", "Cover", "Frequency"))
+  )
+
+ggplot(plot_data, aes(x = Feature_English, y = Value, shape = Metric, color = Metric)) +
+  geom_point(size = 4) +
+  geom_errorbar(aes(ymin = Value - 0.05, ymax = Value + 0.05), width = 0.3) +
+  coord_flip() +
+  labs(title = "Top 10 Feature Importance Metrics", x = "", y = "Importance Value") +
+  theme_minimal() +
+  scale_color_manual(values = c("Gain" = "#1f77b4", "Cover" = "#ff7f0e", "Frequency" = "#2ca02c"))
+
+# ── SHAP Value Analysis ──
+message("\nCalculating SHAP values...")
+
+shap_values <- predict(lgb_model, as.matrix(test_data[, features]), type = "contrib")
+
+if (is.null(shap_values) || ncol(shap_values) == 0) {
+  stop("Error: SHAP values were not generated correctly.")
+}
+
+# Remove bias column and assign feature names
+shap_values <- shap_values[, 1:(ncol(shap_values) - 1)]
+colnames(shap_values) <- features
+
+# SHAP Importance Summary
+shap_importance <- data.frame(
+  Feature = translate_features(colnames(shap_values)),
+  Importance = colMeans(abs(shap_values), na.rm = TRUE)
+) %>%
+  arrange(desc(Importance))
+
+# SHAP Plot
+ggplot(shap_importance[1:15, ], aes(x = reorder(Feature, Importance), y = Importance)) +
+  geom_col(fill = "#440154", alpha = 0.8) +
+  coord_flip() +
+  labs(title = "Global Feature Importance (SHAP Values)",
+       x = "", y = "Mean |SHAP Value|") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5))
+
+
+
+
+
+translated_features <- translate_features(colnames(test_data))  
+translated_shap_values <- translate_features(colnames(shap_values))  
+
+feature_map <- setNames(colnames(test_data), translated_features)
+shap_map <- setNames(colnames(shap_values), translated_shap_values)
+
+top4_features <- shap_importance$Feature[1:4]
+
+original_features <- feature_map[top4_features]
+
+library(ggplot2)
+library(gridExtra)
+
+plot_list <- list()
+
+for (i in seq_along(top4_features)) {
+  feat_translated <- top4_features[i]
+  feat_original <- original_features[i]
+  
+  # Verificar que las características existan en test_data y shap_values
+  if (!is.na(feat_original) && feat_original %in% colnames(test_data) && feat_translated %in% translated_shap_values) {
+    plot_data <- data.frame(
+      Feature_Value = test_data[[feat_original]],  
+      SHAP_Value = shap_values[, shap_map[feat_translated]]
+    ) %>%
+      filter(is.finite(Feature_Value) & is.finite(SHAP_Value))
+    
+    if (nrow(plot_data) > 0) {
+      p <- ggplot(plot_data, aes(x = Feature_Value, y = SHAP_Value)) +
+        geom_point(alpha = 0.3, color = "#2c7bb6") +
+        geom_smooth(method = "loess", formula = y ~ x, 
+                    color = "#d7191c", se = TRUE) +
+        labs(title = paste("SHAP Dependence Plot:", feat_translated),
+             x = feat_translated,
+             y = "SHAP Value") +
+        theme_minimal()
+      
+      plot_list[[length(plot_list) + 1]] <- p
+    }
+  } else {
+    message(paste("Advertencia: La característica", feat_original, "no está presente en test_data o", feat_translated, "no está en shap_values."))
+  }
+}
+
+# Mostrar gráficos si hay contenido en plot_list
+if (length(plot_list) > 0) {
+  grid.arrange(grobs = plot_list, ncol = 2)
+} else {
+  message("Advertencia: No se generaron gráficos de dependencia SHAP.")
+}
+
+translate_features <- function(feature_names) {
+  translations <- c(
+    "litio" = "Lithium",
+    "telurio" = "Tellurium",
+    "estano" = "Tin",
+    "plomo" = "Lead",
+    "localidad_id" = "Location",
+    "edad" = "Age",
+    "manganeso" = "Manganese",
+    "sexo" = "Sex",
+    "talio" = "Thallium",
+    "mercurio" = "Mercury",
+    "selenio" = "Selenium",
+    "titanio" = "Titanium",
+    "yodo" = "Iodine",
+    "zinc" = "Zinc",
+    "estroncio" = "Strontium",
+    "K16_jabb" = "Nutritional status",
+    "cobre" = "Copper",
+    "cadmio" = "Cadmium",
+    "arsenico" = "Arsenic",
+    "cesio" = "Cesium",
+    "niquel" = "Nickel",
+    "boro" = "Boron",
+    "aluminio" = "Aluminium",
+    "cobalto" = "Cobalt",
+    "bario" = "Barium",
+    "molibdeno" = "Molybdenum",
+    "kim1" = "KIM-1"
+  )
+  
+  feature_names %>%
+    tolower() %>%
+    str_remove_all("_u\\d+") %>%  # Elimina sufijos como "_u2"
+    str_remove_all("_ajustado|_adjusted") %>%  # Elimina "_ajustado" o "_adjusted"
+    str_replace_all(setNames(translations, tolower(names(translations)))) %>%
+    str_to_title()
+}
+
+colnames(shap_values) <- translate_features(colnames(shap_values))
+
+pheatmap(
+  abs(shap_values),
+  cluster_rows = FALSE,  
+  cluster_cols = TRUE,   
+  main = "Heatmap of Absolute SHAP Values",
+  color = viridis(100)
+)
+
+install.packages(c("pdp", "ggplot2", "randomForest"))
+
+library(pdp)
+library(ggplot2)
+library(randomForest)
+
+top_vars <- c("litio_u2_ajustado", "telurio_u2_ajustado", "kim1")
+
+data_subset <- test_data[, top_vars] %>%
+  na.omit()  # Elimina filas con valores faltantes
+
+if (nrow(data_subset) == 0) {
+  stop("Error: No hay suficientes datos después de eliminar valores faltantes.")
+}
+
+rf_model <- randomForest(kim1 ~ litio_u2_ajustado + telurio_u2_ajustado, data = data_subset)
+
+# ── Feature Translation Function ──
+translate_features <- function(feature_names) {
+  translations <- c(
+    "litio" = "Lithium", "telurio" = "Tellurium", "estano" = "Tin", "plomo" = "Lead",
+    "localidad_id" = "Location", "edad" = "Age", "manganeso" = "Manganese", "sexo" = "Sex",
+    "talio" = "Thallium", "mercurio" = "Mercury", "selenio" = "Selenium", "titanio" = "Titanium",
+    "yodo" = "Iodine", "zinc" = "Zinc", "estroncio" = "Strontium", "k16_jabb" = "Nutritional Status",
+    "cobre" = "Copper", "cadmio" = "Cadmium", "arsenico" = "Arsenic", "cesio" = "Cesium",
+    "niquel" = "Nickel", "boro" = "Boron", "aluminio" = "Aluminium", "cobalto" = "Cobalt",
+    "bario" = "Barium", "molibdeno" = "Molybdenum", "kim1" = "KIM-1"
+  )
+  
+  feature_names %>%
+    tolower() %>%
+    str_remove_all("_u\\d+|_ajustado|_adjusted") %>%
+    str_replace_all(setNames(translations, tolower(names(translations)))) %>%
+    str_to_title()
+}
+
+# ── Translate SHAP Column Names ──
+translated_shap_names <- translate_features(colnames(shap_values))
+colnames(shap_values) <- translated_shap_names
+
+# ── SHAP Dependence Plots for Top Features ──
+message("\nGenerating SHAP dependence plots...")
+
+top_features <- shap_importance$Feature[1:4]
+original_names <- setNames(colnames(test_data), translate_features(colnames(test_data)))
+shap_map <- setNames(translated_shap_names, translated_shap_names)
+
+plot_list <- list()
+
+for (feat in top_features) {
+  original_feat <- original_names[feat]
+  
+  if (!is.na(original_feat) && original_feat %in% colnames(test_data) && feat %in% colnames(shap_values)) {
+    plot_data <- data.frame(
+      Feature_Value = test_data[[original_feat]],
+      SHAP_Value = shap_values[, feat]
+    ) %>%
+      filter(is.finite(Feature_Value) & is.finite(SHAP_Value))
+    
+    if (nrow(plot_data) > 0) {
+      p <- ggplot(plot_data, aes(x = Feature_Value, y = SHAP_Value)) +
+        geom_point(alpha = 0.3, color = "#2c7bb6") +
+        geom_smooth(method = "loess", formula = y ~ x, color = "#d7191c", se = TRUE) +
+        labs(title = paste("SHAP Dependence Plot:", feat), x = feat, y = "SHAP Value") +
+        theme_minimal()
+      
+      plot_list[[length(plot_list) + 1]] <- p
+    }
+  } else {
+    message(paste("⚠️ Feature", original_feat, "not found in test_data or", feat, "not found in shap_values."))
+  }
+}
+
+if (length(plot_list) > 0) {
+  grid.arrange(grobs = plot_list, ncol = 2)
+} else {
+  message("⚠️ No SHAP dependence plots were generated.")
+}
+
+# ── SHAP Heatmap ──
+message("\nGenerating SHAP heatmap...")
+
+pheatmap(
+  abs(shap_values),
+  cluster_rows = FALSE,
+  cluster_cols = TRUE,
+  main = "Heatmap of Absolute SHAP Values",
+  color = viridis(100)
+)
+
+# ── Random Forest Partial Dependence (Optional) ──
+message("\nTraining Random Forest for PDP...")
+
+top_vars <- c("litio_u2_ajustado", "telurio_u2_ajustado", "kim1")
+
+data_subset <- test_data[, top_vars] %>% na.omit()
+
+if (nrow(data_subset) == 0) {
+  stop("Error: No hay suficientes datos después de eliminar valores faltantes.")
+}
+
+rf_model <- randomForest(kim1 ~ litio_u2_ajustado + telurio_u2_ajustado, data = data_subset)
+
+
+# ── Required Libraries ──
+if (!requireNamespace("mgcv", quietly = TRUE)) install.packages("mgcv")
+if (!requireNamespace("pdp", quietly = TRUE)) install.packages("pdp")
+library(mgcv)
+library(pdp)
+library(dplyr)
+library(ggplot2)
+library(gridExtra)
+
+# ── Convert Categorical Variables to Numeric ──
+datos <- datos %>%
+  mutate(across(c(sexo, localidad_id, k16_jabb), ~as.numeric(as.factor(.x))))
+
+# ── Define Predictor Variables ──
+features <- c(
+  "edad", "sexo", "localidad_id", "k16_jabb", 
+  "litio_u2", "boro_u2", "aluminio_u2", "titanio_u2", "manganeso_u2", "niquel_u2",
+  "cobalto_u2", "cobre_u2", "zinc_u2", "arsenico_u2", "selenio_u2", "estroncio_u2",
+  "molibdeno_u2", "cadmio_u2", "estano_u2", "yodo_u2", "telurio_u2", "cesio_u2",
+  "bario_u2", "mercurio_u2", "talio_u2", "plomo_u2"
+)
+
+# ── Train GAM-Net Model ──
+gam_formula <- as.formula(
+  paste("kim1 ~", paste(sprintf("s(%s)", features), collapse = " + "))
+)
+
+gam_model <- gam(gam_formula, data = datos)
+
+# ── Evaluate GAM-Net Model ──
+summary(gam_model)
+
+plot(gam_model, pages = 1, all.terms = TRUE, shade = TRUE, scale = 0)
+
+# ── Predict and Calculate Metrics ──
+predictions <- predict(gam_model, newdata = datos)
+rmse <- sqrt(mean((datos$kim1 - predictions)^2))
+mae  <- mean(abs(datos$kim1 - predictions))
+
+cat("\n📊 GAM-Net Performance Metrics:\n")
+cat("• RMSE:", round(rmse, 3), "\n")
+cat("• MAE :", round(mae, 3), "\n")
+
+# ── Partial Dependence Plots for Selected Features ──
+selected_vars <- c("litio_u2_ajustado", "telurio_u2_ajustado")
+
+# Ensure data is clean
+data_subset <- test_data[, c(selected_vars, "kim1")] %>% na.omit()
+if (nrow(data_subset) == 0) stop("Error: No data available after removing missing values.")
+
+# Train Random Forest for PDP
+rf_model <- randomForest(kim1 ~ ., data = data_subset)
+
+# Generate PDPs
+pdp_plots <- lapply(selected_vars, function(var) {
+  pd <- partial(rf_model, pred.var = var, train = data_subset)
+  ggplot(pd, aes_string(x = var, y = "yhat")) +
+    geom_line(color = ifelse(var == "litio_u2_ajustado", "#2c7bb6", "#d7191c"), size = 1) +
+    labs(title = paste("Partial Dependence Plot:", translate_features(var)),
+         x = translate_features(var), y = "Predicted KIM-1") +
+    theme_minimal()
+})
+
+# Display PDPs
+grid.arrange(grobs = pdp_plots, ncol = 2)
+
+
+
+# ── 1. Load Required Libraries ──
+library(mgcv)        # GAM modeling
+library(ggplot2)     # Visualization
+library(gridExtra)   # Grid layout for plots
+
+# ── 2. Preprocess Data ──
+preprocess_data <- function(df) {
+  df[df == Inf | df == -Inf] <- NA
+  df <- df[, colSums(is.na(df)) < nrow(df)]  # Remove all-NA columns
+  for (col in names(df)) {
+    if (any(is.na(df[[col]]))) {
+      df[[col]][is.na(df[[col]])] <- median(df[[col]], na.rm = TRUE)
+    }
+  }
+  return(df)
+}
+
+data_subset <- preprocess_data(data_subset)
+
+# ── 3. Fit GAM-Net Model ──
+gam_model <- gam(kim1 ~ s(litio_u2) + s(telurio_u2) + s(estano_u2) + s(plomo_u2) +
+                       s(localidad_id) + s(edad) + s(manganeso_u2) +
+                       s(sexo) + s(talio_u2) + s(molibdeno_u2),
+                 data = data_subset)
+
+# ── 4. Partial Dependence Plot Function ──
+plot_gam <- function(model, variable, label) {
+  if (!(variable %in% names(model$model))) {
+    message(paste("⚠️ Variable", variable, "not found in model. Skipping plot."))
+    return(NULL)
+  }
+  
+  valid_vals <- na.omit(model$model[[variable]])
+  if (length(valid_vals) == 0) {
+    message(paste("⚠️ No valid values for", variable, ". Skipping plot."))
+    return(NULL)
+  }
+
+  df_plot <- data.frame(Variable = seq(min(valid_vals), max(valid_vals), length.out = 100))
+  pred_data <- data_subset[rep(1, 100), ]
+  pred_data[[variable]] <- df_plot$Variable
+
+  for (col in names(pred_data)) {
+    if (col != variable) {
+      pred_data[[col]] <- mean(data_subset[[col]], na.rm = TRUE)
+    }
+  }
+
+  pred_fit <- predict(model, newdata = pred_data, se.fit = TRUE)
+  df_plot$Fit <- pred_fit$fit
+  df_plot$Lower <- pred_fit$fit - 1.96 * pred_fit$se.fit
+  df_plot$Upper <- pred_fit$fit + 1.96 * pred_fit$se.fit
+
+  ggplot(df_plot, aes(x = Variable, y = Fit)) +
+    geom_line(color = "#2c7bb6", size = 1) +
+    geom_ribbon(aes(ymin = Lower, ymax = Upper), alpha = 0.2, fill = "#2c7bb6") +
+    labs(title = paste("GAM Partial Dependence Plot:", label),
+         x = label, y = "Estimated Contribution to KIM-1") +
+    theme_minimal()
+}
+
+# ── 5. Generate Partial Dependence Plots ──
+predictors <- c("litio_u2_ajustado", "telurio_u2_ajustado", "estano_u2_ajustado",
+                "plomo_u2_ajustado", "localidad_id", "edad", "manganeso_u2_ajustado",
+                "sexo", "talio_u2_ajustado", "molibdeno_u2_ajustado")
+
+valid_predictors <- predictors[predictors %in% names(data_subset)]
+
+plots <- lapply(valid_predictors, function(var) plot_gam(gam_model, var, var))
+plots <- Filter(Negate(is.null), plots)
+
+if (length(plots) > 0) {
+  grid.arrange(grobs = plots, ncol = 2)
+} else {
+  message("⚠️ No plots generated due to missing or invalid predictors.")
+}
+
+# ── 6. Predict and Summarize ──
+test_predictions_gam <- predict(gam_model, newdata = data_subset)
+summary(gam_model)
+
+
+
+
+
